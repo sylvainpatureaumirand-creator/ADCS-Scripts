@@ -13,7 +13,7 @@
 # * GNU General Public License for more details.
 # *
 # * You should have received a copy of the GNU General Public License
-# * along with SyD.  If not, see <https://www.gnu.org/licenses/>.
+# * along with this project.  If not, see <https://www.gnu.org/licenses/>.
 #*/ 
 
 #############################################################################
@@ -180,3 +180,4 @@ Main
 $Time_Stop = Get-Date
 $Time_Delay = $Time_Stop - $Time_Start
 Write-Host "Temps de traitement : $($Time_Delay.ToString())"
+
