@@ -1,140 +1,100 @@
 #Requires -RunAsAdministrator
+#Requires -Version 5.1
 
-#/*
-# * Copyright (C) 2025 SylPaMir <sylvain.patureau.mirand@gmail.com>
-# * This file is part of PowerShell Project.
-# *
-# * SyD is free software: you can redistribute it and/or modify
-# * it under the terms of the GNU General Public License as published by
-# * the Free Software Foundation, either version 3 of the License, or
-# * (at your option) any later version.
-# *
-# * SyD is distributed in the hope that it will be useful,
-# * but WITHOUT ANY WARRANTY; without even the implied warranty of
-# * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# * GNU General Public License for more details.
-# *
-# * You should have received a copy of the GNU General Public License
-# * along with this project.  If not, see <https://www.gnu.org/licenses/>.
-#*/ 
+<#
+Copyright (C) 2025 SyPaMir
+GPL-3.0-or-later
+https://www.gnu.org/licenses/gpl-3.0.html
+#>
 
-###########################################################################################################
-# Script de déploiement d'un ADCS et de création de la RootCa de sa CRL, de creation de Sub
-###########################################################################################################
-
-
+[CmdletBinding()]
 param(
-
-    [Parameter(Mandatory=$true)]
-    [ValidateSet(
-        "install",
-        "root",
-        "csr",
-        "sign",
-        "crl",
-        "bundle"
-    )]
+    [Parameter(Mandatory)]
+    [ValidateSet("install","root","csr","sign","crl","bundle")]
     [string]$Action,
 
+    [ValidateNotNullOrEmpty()]
     [string]$CAName = "CORP",
 
+    [ValidateNotNullOrEmpty()]
     [string]$Domain = "corp",
 
+    [ValidateNotNullOrEmpty()]
     [string]$Org = "local",
 
-    [ValidateSet(
-        "RSA",
-        "ECDSA"
-    )]
+    [ValidateSet("RSA","ECDSA")]
     [string]$KeyType = "RSA",
 
-    [ValidateSet(
-        "ROOT",
-        "POLICY",
-        "ISSUING"
-    )]
+    [ValidateSet("ROOT","POLICY","ISSUING")]
     [string]$CAType = "ISSUING",
 
-    [ValidateSet(
-        "SERVER",
-        "CLIENT",
-        "CODESIGN",
-        "MIXED"
-    )]
+    [ValidateSet("SERVER","CLIENT","CODESIGN","MIXED")]
     [string]$Profile = "SERVER",
 
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
     [string]$SubCAName
-
 )
 
-$FQDN = "$Domain.$Org"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
 
 $BaseDir = "C:\PKI"
+$FQDN = "$Domain.$Org"
 
-if(!(Test-Path $BaseDir))
-{
-    New-Item `
-        -ItemType Directory `
-        -Path $BaseDir `
-        -Force | Out-Null
+if (-not (Test-Path -LiteralPath $BaseDir)) {
+    New-Item -ItemType Directory -Path $BaseDir -Force | Out-Null
 }
 
-###########################################################
-# ADMIN CHECK
-###########################################################
-
 function Test-Administrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 
-    $CurrentUser = New-Object Security.Principal.WindowsPrincipal(
-        [Security.Principal.WindowsIdentity]::GetCurrent()
-    )
-
-    return $CurrentUser.IsInRole(
+    return $principal.IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )
 }
 
-###########################################################
-# INSTALL ADCS
-###########################################################
-
-function Install-ADCSRole {
-
-    Write-Host ""
-    Write-Host "Installing ADCS..."
-    Write-Host ""
-
-    Install-WindowsFeature `
-        ADCS-Cert-Authority `
-        -IncludeManagementTools
-}
-
-###########################################################
-# CRYPTO PARAMETERS
-###########################################################
-
-function Get-KeyParameters {
-
+function Assert-LastExitCode {
     param(
-        [string]$KeyType
+        [Parameter(Mandatory)]
+        [int]$ExitCode,
+
+        [Parameter(Mandatory)]
+        [string]$Operation
     )
 
-    switch($KeyType)
-    {
+    if ($ExitCode -ne 0) {
+        throw "$Operation failed with exit code $ExitCode."
+    }
+}
+
+function Install-ADCSRole {
+    Write-Host "`nInstalling ADCS role..." -ForegroundColor Cyan
+
+    $feature = Install-WindowsFeature `
+        ADCS-Cert-Authority `
+        -IncludeManagementTools `
+        -IncludeAllSubFeature `
+        -Restart:$false
+
+    if ($feature.ExitCode -eq "Failed") {
+        throw "The ADCS role installation failed."
+    }
+}
+
+function Get-KeyParameters {
+    param([string]$KeyType)
+
+    switch ($KeyType) {
         "RSA" {
-
-            return @{
-
+            [pscustomobject]@{
                 Provider = "RSA#Microsoft Software Key Storage Provider"
                 Hash = "SHA384"
                 Length = 4096
             }
         }
-
         "ECDSA" {
-
-            return @{
-
+            [pscustomobject]@{
                 Provider = "ECDSA_P384#Microsoft Software Key Storage Provider"
                 Hash = "SHA384"
                 Length = 0
@@ -143,177 +103,141 @@ function Get-KeyParameters {
     }
 }
 
-###########################################################
-# PATH LENGTH
-###########################################################
-
 function Get-PathLength {
+    param([string]$CAType)
 
-    param(
-        [string]$CAType
-    )
-
-    switch($CAType)
-    {
+    switch ($CAType) {
         "ROOT"    { return 2 }
         "POLICY"  { return 1 }
         "ISSUING" { return 0 }
     }
 }
 
-###########################################################
-# ROOT CA CREATION
-###########################################################
-
 function New-RootCA {
+    $crypto = Get-KeyParameters -KeyType $KeyType
+    $rootCAName = "$CAName-ROOT-CA"
 
-    $Crypto = Get-KeyParameters $KeyType
+    Write-Host "`nCreating Root CA: $rootCAName" -ForegroundColor Cyan
 
-    $RootCAName = "$CAName-ROOT-CA"
-
-    Write-Host ""
-    Write-Host "Creating Root CA : $RootCAName"
-    Write-Host ""
-
-    if($KeyType -eq "RSA")
-    {
-        Install-AdcsCertificationAuthority `
-            -CAType StandaloneRootCA `
-            -CACommonName $RootCAName `
-            -CADistinguishedNameSuffix "DC=$Domain,DC=$Org" `
-            -CryptoProviderName $Crypto.Provider `
-            -HashAlgorithmName $Crypto.Hash `
-            -KeyLength $Crypto.Length `
-            -ValidityPeriod Years `
-            -ValidityPeriodUnits 20 `
-            -DatabaseDirectory "C:\Windows\System32\CertLog" `
-            -LogDirectory "C:\Windows\System32\CertLog" `
-            -Force
-    }
-    else
-    {
-        Install-AdcsCertificationAuthority `
-            -CAType StandaloneRootCA `
-            -CACommonName $RootCAName `
-            -CADistinguishedNameSuffix "DC=$Domain,DC=$Org" `
-            -CryptoProviderName $Crypto.Provider `
-            -HashAlgorithmName $Crypto.Hash `
-            -ValidityPeriod Years `
-            -ValidityPeriodUnits 20 `
-            -DatabaseDirectory "C:\Windows\System32\CertLog" `
-            -LogDirectory "C:\Windows\System32\CertLog" `
-            -Force
+    $parameters = @{
+        CAType = "StandaloneRootCA"
+        CACommonName = $rootCAName
+        CADistinguishedNameSuffix = "DC=$Domain,DC=$Org"
+        CryptoProviderName = $crypto.Provider
+        HashAlgorithmName = $crypto.Hash
+        ValidityPeriod = "Years"
+        ValidityPeriodUnits = 20
+        DatabaseDirectory = "C:\Windows\System32\CertLog"
+        LogDirectory = "C:\Windows\System32\CertLog"
+        Force = $true
     }
 
-    certutil -setreg CA\AuditFilter 127
+    if ($KeyType -eq "RSA") {
+        $parameters["KeyLength"] = $crypto.Length
+    }
 
-    certutil -setreg CA\ValidityPeriodUnits 20
+    Install-AdcsCertificationAuthority @parameters
 
-    certutil -setreg CA\CRLPeriodUnits 5
+    & certutil.exe -setreg "CA\AuditFilter" 127
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CA audit filter"
 
-    certutil -setreg CA\CRLPeriod "Years"
+    & certutil.exe -setreg "CA\ValidityPeriodUnits" 20
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CA validity period"
 
-    Restart-Service CertSvc
+    & certutil.exe -setreg "CA\CRLPeriodUnits" 5
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CRL period units"
 
+    & certutil.exe -setreg "CA\CRLPeriod" "Years"
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CRL period"
+
+    Restart-Service CertSvc -Force
     Configure-CDPAIA
 }
 
-###########################################################
-# CONFIGURE AIA CDP
-###########################################################
-
 function Configure-CDPAIA {
+    Write-Host "`nConfiguring CDP/AIA" -ForegroundColor Cyan
 
-    Write-Host ""
-    Write-Host "Configuring CDP/AIA"
-    Write-Host ""
+    $caCertURLs = @(
+        "1:C:\Windows\System32\CertSrv\CertEnroll\%1_%3%4.crt"
+        "2:http://pki.$FQDN/AIA/%1_%3%4.crt"
+    ) -join [Environment]::NewLine
 
-    certutil -setreg CA\CACertPublicationURLs `
-"1:C:\Windows\System32\CertSrv\CertEnroll\%1_%3%4.crt
-2:http://pki.$FQDN/aia/%1_%3%4.crt"
+    $crlURLs = @(
+        "1:C:\Windows\System32\CertSrv\CertEnroll\%3%8%9.crl"
+        "2:http://pki.$FQDN/CRL/%3%8%9.crl"
+    ) -join [Environment]::NewLine
 
-    certutil -setreg CA\CRLPublicationURLs `
-"1:C:\Windows\System32\CertSrv\CertEnroll\%3%8%9.crl
-2:http://pki.$FQDN/crl/%3%8%9.crl"
+    & certutil.exe -setreg "CA\CACertPublicationURLs" $caCertURLs
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CA certificate publication URLs"
 
-    Restart-Service CertSvc
+    & certutil.exe -setreg "CA\CRLPublicationURLs" $crlURLs
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CRL publication URLs"
+
+    Restart-Service CertSvc -Force
 }
-
-###########################################################
-# CIDR TO MASK
-###########################################################
 
 function Convert-CIDRToMask {
+    param([Parameter(Mandatory)][string]$CIDR)
 
-    param(
-        [string]$CIDR
-    )
-
-    $Network,$Prefix = $CIDR.Split('/')
-    $Mask = [uint32]0
-
-    for($i=0;$i -lt $Prefix;$i++)
-    {
-        $Mask = $Mask -bor (1 -shl (31-$i))
+    $parts = $CIDR.Split('/')
+    if ($parts.Count -ne 2) {
+        throw "Invalid CIDR address: $CIDR"
     }
 
-    $MaskIP = "{0}.{1}.{2}.{3}" -f `
-        (($Mask -shr 24)-band 255),
-        (($Mask -shr 16)-band 255),
-        (($Mask -shr 8)-band 255),
-        ($Mask-band 255)
+    $network = $parts[0]
+    $prefixText = $parts[1]
 
-    return "$Network $MaskIP"
+    if (-not [IPAddress]::TryParse($network,[ref]$null)) {
+        throw "Invalid IPv4 network address: $network"
+    }
+
+    [int]$prefix = 0
+    if (-not [int]::TryParse($prefixText,[ref]$prefix) -or
+        $prefix -lt 0 -or $prefix -gt 32) {
+        throw "Invalid IPv4 prefix: $prefixText"
+    }
+
+    [uint32]$mask = 0
+    for ($i = 0; $i -lt $prefix; $i++) {
+        $mask = $mask -bor [uint32](1 -shl (31 - $i))
+    }
+
+    $maskIP = "{0}.{1}.{2}.{3}" -f `
+        (($mask -shr 24) -band 255),
+        (($mask -shr 16) -band 255),
+        (($mask -shr 8) -band 255),
+        ($mask -band 255)
+
+    return "$network $maskIP"
 }
 
-###########################################################
-# SUBCA PROFILES
-###########################################################
-
 function Get-SubCAProfile {
+    param([Parameter(Mandatory)][string]$Profile)
 
-    param(
-        [string]$Profile
-    )
-
-    switch($Profile.ToUpper())
-    {
-
+    switch ($Profile.ToUpperInvariant()) {
         "SERVER" {
-            return @{
+            [pscustomobject]@{
                 Name = "SERVER"
                 Description = "TLS Server CA"
-                EKU = @(
-                    "1.3.6.1.5.5.7.3.1"
-                )
+                EKU = @("1.3.6.1.5.5.7.3.1")
             }
         }
-
         "CLIENT" {
-
-            return @{
+            [pscustomobject]@{
                 Name = "CLIENT"
                 Description = "User Authentication CA"
-                EKU = @(
-                    "1.3.6.1.5.5.7.3.2"
-                )
+                EKU = @("1.3.6.1.5.5.7.3.2")
             }
         }
-
         "CODESIGN" {
-
-            return @{
+            [pscustomobject]@{
                 Name = "CODESIGN"
                 Description = "Code Signing CA"
-                EKU = @(
-                    "1.3.6.1.5.5.7.3.3"
-                )
+                EKU = @("1.3.6.1.5.5.7.3.3")
             }
         }
-
         "MIXED" {
-
-            return @{
+            [pscustomobject]@{
                 Name = "MIXED"
                 Description = "Server + Client CA"
                 EKU = @(
@@ -322,96 +246,55 @@ function Get-SubCAProfile {
                 )
             }
         }
-
         default {
-
-            throw "Unknown profile : $Profile"
+            throw "Unknown profile: $Profile"
         }
     }
 }
 
-###########################################################
-# NAME CONSTRAINT PROFILES
-###########################################################
-
 function Get-SubConstraints {
+    param([Parameter(Mandatory)][string]$SubCAName)
 
-    param(
-        [string]$SubCAName
-    )
-
-    switch($SubCAName.ToUpper())
-    {
-
-        ###################################################
-        # TLS SERVERS
-        ###################################################
-
+    switch ($SubCAName.ToUpperInvariant()) {
         "TLS-SERVERS-CA" {
-
-            return @{
-
+            [pscustomobject]@{
                 PathLength = 0
-
                 DNS = @(
-                    ".servers.corp.local"
-                    ".apps.corp.local"
-                    ".api.corp.local"
+                    ".servers.$Domain.$Org"
+                    ".apps.$Domain.$Org"
+                    ".api.$Domain.$Org"
                 )
-
                 UPN = @()
-
                 RFC822 = @()
-
                 URI = @()
-
                 IP = @(
                     "10.0.0.0/8"
                     "172.16.0.0/12"
                 )
             }
         }
-
-        ###################################################
-        # CLIENTS
-        ###################################################
-
         "CLIENTS-CA" {
-            return @{
+            [pscustomobject]@{
                 PathLength = 0
                 DNS = @()
-                UPN = @(
-                    "@corp.local"
-                )
+                UPN = @("@$FQDN")
                 RFC822 = @()
                 URI = @()
                 IP = @()
             }
         }
-
-        ###################################################
-        # DEVELOPER CA
-        ###################################################
-
         "CODESIGN-CA" {
-            return @{
+            [pscustomobject]@{
                 PathLength = 0
                 DNS = @()
                 UPN = @()
-                RFC822 = @(
-                    "@dev.corp.local"
-                )
+                RFC822 = @("@dev.$FQDN")
                 URI = @()
                 IP = @()
             }
         }
-
-        ###################################################
-        # DEFAULT
-        ###################################################
-
         default {
-            return @{
+            [pscustomobject]@{
                 PathLength = 0
                 DNS = @()
                 UPN = @()
@@ -423,26 +306,21 @@ function Get-SubConstraints {
     }
 }
 
-###########################################################
-# BUILD CSR INF
-###########################################################
-
 function New-CSRINF {
-
     param(
-        [string]$SubCAName,
-        [string]$KeyType
+        [Parameter(Mandatory)][string]$SubCAName,
+        [Parameter(Mandatory)][ValidateSet("RSA","ECDSA")][string]$KeyType
     )
 
-    $INFFile = Join-Path $BaseDir "$SubCAName.inf"
-    if($KeyType -eq "RSA")
-    {
+    $infFile = Join-Path $BaseDir "$SubCAName.inf"
 
-@"
+    if ($KeyType -eq "RSA") {
+        $content = @"
 [Version]
-Signature=`"$Windows NT$`"
+Signature="$Windows NT$"
+
 [NewRequest]
-Subject = `"CN=$SubCAName`"
+Subject = "CN=$SubCAName"
 KeyAlgorithm = RSA
 KeyLength = 4096
 HashAlgorithm = SHA384
@@ -451,19 +329,17 @@ Exportable = FALSE
 RequestType = PKCS10
 KeySpec = 1
 KeyUsage = 0x06
-ProviderName = `"Microsoft Software Key Storage Provider`"
+ProviderName = "Microsoft Software Key Storage Provider"
 Silent = TRUE
-"@ | Out-File $INFFile -Encoding ASCII
-
+"@
     }
-    else
-    {
-
-@"
+    else {
+        $content = @"
 [Version]
-Signature=`"$Windows NT$`"
+Signature="$Windows NT$"
+
 [NewRequest]
-Subject = `"CN=$SubCAName`"
+Subject = "CN=$SubCAName"
 KeyAlgorithm = ECDSA_P384
 HashAlgorithm = SHA384
 MachineKeySet = TRUE
@@ -471,493 +347,244 @@ Exportable = FALSE
 RequestType = PKCS10
 KeySpec = 1
 KeyUsage = 0x06
-ProviderName = `"Microsoft Software Key Storage Provider`"
+ProviderName = "Microsoft Software Key Storage Provider"
 Silent = TRUE
-
-"@ | Out-File $INFFile -Encoding ASCII
+"@
     }
-    return $INFFile
-}
 
-###########################################################
-# CREATE SUBCA CSR
-###########################################################
+    $content | Set-Content -LiteralPath $infFile -Encoding ASCII
+    return $infFile
+}
 
 function New-SubCACSR {
     param(
-        [Parameter(Mandatory)]
-        [string]$SubCAName,
-        [Parameter(Mandatory)]
-        [string]$Profile,
-        [Parameter(Mandatory)]
-        [string]$KeyType
+        [Parameter(Mandatory)][string]$SubCAName,
+        [Parameter(Mandatory)][string]$Profile,
+        [Parameter(Mandatory)][string]$KeyType
     )
 
-    Write-Host ""
-    Write-Host "Generating SubCA CSR..."
-    Write-Host ""
+    $profileData = Get-SubCAProfile -Profile $Profile
 
-    $ProfileData = Get-SubCAProfile $Profile
+    Write-Host "`nGenerating SubCA CSR..." -ForegroundColor Cyan
+    Write-Host "Profile: $($profileData.Name)"
+    Write-Host "Description: $($profileData.Description)"
 
-    Write-Host "Profile : $($ProfileData.Name)"
-    Write-Host "Description : $($ProfileData.Description)"
-    Write-Host ""
+    $infFile = New-CSRINF -SubCAName $SubCAName -KeyType $KeyType
+    $reqFile = Join-Path $BaseDir "$SubCAName.req"
 
-    $INFFile = New-CSRINF `
-        -SubCAName $SubCAName `
-        -KeyType $KeyType
+    & certreq.exe -new $infFile $reqFile
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "CSR generation"
 
-    $REQFile = Join-Path $BaseDir "$SubCAName.req"
-
-    certreq `
-        -new `
-        $INFFile `
-        $REQFile
-
-    if(!(Test-Path $REQFile))
-    {
-        throw "CSR generation failed."
+    if (-not (Test-Path -LiteralPath $reqFile)) {
+        throw "CSR generation failed: $reqFile was not created."
     }
 
-    Write-Host ""
-    Write-Host "CSR generated:"
-    Write-Host $REQFile
-    Write-Host ""
-
-    return $REQFile
+    Write-Host "`nCSR generated:"
+    Write-Host $reqFile
+    return $reqFile
 }
-
-###########################################################
-# DISPLAY CONSTRAINTS
-###########################################################
 
 function Show-SubCAConstraints {
+    param([Parameter(Mandatory)][string]$SubCAName)
 
-    param(
-        [string]$SubCAName
-    )
+    $constraints = Get-SubConstraints -SubCAName $SubCAName
 
-    $Constraints = Get-SubConstraints $SubCAName
-
-    Write-Host ""
-    Write-Host "============================="
+    Write-Host "`n============================="
     Write-Host "Name Constraints"
-    Write-Host "============================="
-    Write-Host ""
+    Write-Host "=============================`n"
+    Write-Host "PathLength: $($constraints.PathLength)"
 
-    Write-Host "PathLength : $($Constraints.PathLength)"
-
-    if($Constraints.DNS.Count -gt 0)
-    {
-        Write-Host ""
-        Write-Host "DNS :"
-
-        foreach($Value in $Constraints.DNS)
-        {
-            Write-Host "  $Value"
+    foreach ($item in @(
+        @{ Name = "DNS"; Values = $constraints.DNS }
+        @{ Name = "UPN"; Values = $constraints.UPN }
+        @{ Name = "RFC822"; Values = $constraints.RFC822 }
+        @{ Name = "URI"; Values = $constraints.URI }
+        @{ Name = "IP"; Values = $constraints.IP }
+    )) {
+        if ($item.Values.Count -gt 0) {
+            Write-Host "`n$($item.Name):"
+            foreach ($value in $item.Values) {
+                Write-Host "  $value"
+            }
         }
     }
-
-    if($Constraints.UPN.Count -gt 0)
-    {
-        Write-Host ""
-        Write-Host "UPN :"
-
-        foreach($Value in $Constraints.UPN)
-        {
-            Write-Host "  $Value"
-        }
-    }
-
-    if($Constraints.RFC822.Count -gt 0)
-    {
-        Write-Host ""
-        Write-Host "RFC822 :"
-
-        foreach($Value in $Constraints.RFC822)
-        {
-            Write-Host "  $Value"
-        }
-    }
-
-    if($Constraints.URI.Count -gt 0)
-    {
-        Write-Host ""
-        Write-Host "URI :"
-
-        foreach($Value in $Constraints.URI)
-        {
-            Write-Host "  $Value"
-        }
-    }
-
-    if($Constraints.IP.Count -gt 0)
-    {
-        Write-Host ""
-        Write-Host "IP :"
-
-        foreach($Value in $Constraints.IP)
-        {
-            Write-Host "  $Value"
-        }
-    }
-    Write-Host ""
 }
-
-###########################################################
-# POLICY INF GENERATION
-###########################################################
 
 function New-PolicyINF {
-
     param(
-
-        [string]$SubCAName,
-        [string]$Profile
-
+        [Parameter(Mandatory)][string]$SubCAName,
+        [Parameter(Mandatory)][string]$Profile
     )
 
-    $Constraints = Get-SubConstraints $SubCAName
-    $PolicyFile = Join-Path $BaseDir "$SubCAName-policy.inf"
-    $Policy = @()
+    $constraints = Get-SubConstraints -SubCAName $SubCAName
+    $policyFile = Join-Path $BaseDir "$SubCAName-policy.inf"
+    $policy = [System.Collections.Generic.List[string]]::new()
 
-    #######################################################
-    # VERSION
-    #######################################################
+    $policy.Add("[Version]")
+    $policy.Add('Signature="$Windows NT$"')
+    $policy.Add("")
+    $policy.Add("[Extensions]")
+    $policy.Add("")
 
-    $Policy += "[Version]"
-    $Policy += 'Signature="$Windows NT$"'
-    $Policy += ""
+    $policy.Add('2.5.29.19 = "{critical}{text}"')
+    $policy.Add("ca=true")
+    $policy.Add("pathlength=$($constraints.PathLength)")
+    $policy.Add("")
 
-    #######################################################
-    # EXTENSIONS
-    #######################################################
+    $policy.Add('2.5.29.15 = "{critical}{text}"')
+    $policy.Add("keyCertSign")
+    $policy.Add("cRLSign")
+    $policy.Add("")
 
-    $Policy += "[Extensions]"
+    $policy.Add('2.5.29.32 = "{text}"')
+    switch ($Profile.ToUpperInvariant()) {
+        "SERVER"   { $policy.Add("1.3.6.1.4.1.99999.1.1") }
+        "CLIENT"   { $policy.Add("1.3.6.1.4.1.99999.1.2") }
+        "CODESIGN" { $policy.Add("1.3.6.1.4.1.99999.1.3") }
+        "MIXED"    { $policy.Add("1.3.6.1.4.1.99999.1.4") }
+        default    { throw "Unknown profile: $Profile" }
+    }
+    $policy.Add("")
 
-    #######################################################
-    # BASIC CONSTRAINTS
-    #######################################################
+    $nameConstraints = [System.Collections.Generic.List[string]]::new()
 
-    $Policy += '2.5.29.19="{critical}{text}"'
-    $Policy += "CA=TRUE&PathLength=$($Constraints.PathLength)"
-    $Policy += ""
+    foreach ($value in $constraints.DNS) {
+        $nameConstraints.Add("subtree=include")
+        $nameConstraints.Add("dns=$value")
+    }
+    foreach ($value in $constraints.UPN) {
+        $nameConstraints.Add("subtree=include")
+        $nameConstraints.Add("upn=$value")
+    }
+    foreach ($value in $constraints.RFC822) {
+        $nameConstraints.Add("subtree=include")
+        $nameConstraints.Add("rfc822=$value")
+    }
+    foreach ($value in $constraints.URI) {
+        $nameConstraints.Add("subtree=include")
+        $nameConstraints.Add("url=$value")
+    }
+    foreach ($value in $constraints.IP) {
+        $networkAndMask = Convert-CIDRToMask -CIDR $value
+        $nameConstraints.Add("subtree=include")
+        $nameConstraints.Add("ip=$networkAndMask")
+    }
 
-    #######################################################
-    # KEY USAGE
-    #######################################################
-
-    $Policy += '2.5.29.15="{critical}{text}"'
-    $Policy += "KeyCertSign"
-    $Policy += "CRLSign"
-    $Policy += ""
-
-    #######################################################
-    # CERTIFICATE POLICIES
-    #######################################################
-
-    $Policy += '2.5.29.32="{text}"'
-
-    switch($Profile)
-    {
-        "SERVER" {
-            $Policy += "1.3.6.1.4.1.99999.1.1"
+    if ($nameConstraints.Count -gt 0) {
+        $policy.Add('2.5.29.30 = "{critical}{text}"')
+        foreach ($line in $nameConstraints) {
+            $policy.Add($line)
         }
-        "CLIENT" {
-            $Policy += "1.3.6.1.4.1.99999.1.2"
-        }
-        "CODESIGN" {
-            $Policy += "1.3.6.1.4.1.99999.1.3"
-        }
-        "MIXED" {
-            $Policy += "1.3.6.1.4.1.99999.1.4"
-        }
+        $policy.Add("")
     }
 
-    $Policy += ""
-
-    #######################################################
-    # NAME CONSTRAINTS
-    #######################################################
-
-    $NC = @()
-
-    foreach($DNS in $Constraints.DNS)
-    {
-        $NC += "SubTree=Include&DNS=$DNS"
-    }
-
-    foreach($UPN in $Constraints.UPN)
-    {
-        $NC += "SubTree=Include&UPN=$UPN"
-    }
-
-    foreach($RFC822 in $Constraints.RFC822)
-    {
-        $NC += "SubTree=Include&RFC822=$RFC822"
-    }
-
-    foreach($URI in $Constraints.URI)
-    {
-        $NC += "SubTree=Include&URL=$URI"
-    }
-
-    foreach($IP in $Constraints.IP)
-    {
-        $MaskIP = Convert-CIDRToMask $IP
-
-        $NC += "SubTree=Include&IP=$MaskIP"
-    }
-
-    if($NC.Count -gt 0)
-    {
-        $Policy += '2.5.29.30="{critical}{text}"'
-        foreach($Line in $NC)
-        {
-            $Policy += $Line
-        }
-        $Policy += ""
-    }
-
-    #######################################################
-    # WRITE FILE
-    #######################################################
-
-    $Policy | Out-File `
-        $PolicyFile `
-        -Encoding ASCII
-
-    return $PolicyFile
+    $policy | Set-Content -LiteralPath $policyFile -Encoding ASCII
+    return $policyFile
 }
 
-###########################################################
-# SIGN SUBCA
-###########################################################
-
 function Sign-SubCA {
-
     param(
-
-        [Parameter(Mandatory)]
-        [string]$SubCAName,
-        [Parameter(Mandatory)]
-        [string]$Profile
-
+        [Parameter(Mandatory)][string]$SubCAName,
+        [Parameter(Mandatory)][string]$Profile
     )
 
-    $RequestFile = Join-Path `
-        $BaseDir `
-        "$SubCAName.req"
-
-    if(!(Test-Path $RequestFile))
-    {
-        throw "CSR not found : $RequestFile"
+    $requestFile = Join-Path $BaseDir "$SubCAName.req"
+    if (-not (Test-Path -LiteralPath $requestFile)) {
+        throw "CSR not found: $requestFile"
     }
 
-    $PolicyFile = New-PolicyINF `
+    $policyFile = New-PolicyINF `
         -SubCAName $SubCAName `
         -Profile $Profile
 
-    $CertificateFile = Join-Path `
-        $BaseDir `
-        "$SubCAName.cer"
+    $certificateFile = Join-Path $BaseDir "$SubCAName.cer"
 
-    Write-Host ""
-    Write-Host "Signing SubCA..."
-    Write-Host ""
+    Write-Host "`nSigning SubCA..." -ForegroundColor Cyan
 
-    certreq `
-        -submit `
-        -policy $PolicyFile `
-        $RequestFile `
-        $CertificateFile
+    & certreq.exe -submit `
+        -config "" `
+        -attrib "CertificateTemplate:SubordinateCA" `
+        -policy $policyFile `
+        $requestFile `
+        $certificateFile
 
-    if($LASTEXITCODE -ne 0)
-    {
-        throw "Certificate issuance failed."
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Subordinate CA issuance"
+
+    if (-not (Test-Path -LiteralPath $certificateFile)) {
+        throw "Certificate issuance failed: $certificateFile was not created."
     }
 
-    Write-Host ""
-    Write-Host "Certificate issued:"
-    Write-Host $CertificateFile
-    Write-Host ""
-}
+    & certreq.exe -accept $certificateFile
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Installing the issued SubCA certificate"
 
-###########################################################
-# GENERATE CRL
-###########################################################
+    Write-Host "`nCertificate issued:"
+    Write-Host $certificateFile
+}
 
 function Publish-CRL {
+    Write-Host "`nGenerating CRL..." -ForegroundColor Cyan
 
-    Write-Host ""
-    Write-Host "Generating CRL..."
-    Write-Host ""
+    & certutil.exe -crl
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "CRL generation"
 
-    certutil -crl
-
-    if($LASTEXITCODE -ne 0)
-    {
-        throw "CRL generation failed."
-    }
-
-    Write-Host ""
-    Write-Host "CRL generated."
-    Write-Host ""
+    Write-Host "`nCRL generated."
 }
-
-###########################################################
-# EXPORT ROOT BUNDLE
-###########################################################
 
 function Export-RootBundle {
+    $exportDir = Join-Path $BaseDir "Export"
 
-    $ExportDir = Join-Path `
-        $BaseDir `
-        "Export"
-
-    if(!(Test-Path $ExportDir))
-    {
-        New-Item `
-            -ItemType Directory `
-            -Path $ExportDir `
-            -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $exportDir)) {
+        New-Item -ItemType Directory -Path $exportDir -Force | Out-Null
     }
 
-    certutil -ca.cert `
-        "$ExportDir\RootCA.cer"
+    & certutil.exe -ca.cert "$exportDir\RootCA.cer"
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Exporting Root CA"
 
-    certutil -crl
+    & certutil.exe -crl
+    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Generating CRL"
 
     Copy-Item `
-        "C:\Windows\System32\CertSrv\CertEnroll\*" `
-        $ExportDir `
+        -LiteralPath "C:\Windows\System32\CertSrv\CertEnroll" `
+        -Destination $exportDir `
+        -Recurse `
         -Force
 
-    Write-Host ""
-    Write-Host "Bundle exported :"
-    Write-Host $ExportDir
-    Write-Host ""
+    Write-Host "`nBundle exported:"
+    Write-Host $exportDir
 }
 
-###########################################################
-# DISPLAY HIERARCHY
-###########################################################
-
-function Show-PKIHierarchy {
-
-    Write-Host ""
-    Write-Host "==============================="
-    Write-Host "PKI HIERARCHY"
-    Write-Host "==============================="
-    Write-Host ""
-
-    Write-Host "ROOT CA"
-    Write-Host "  |"
-    Write-Host "  +-- TLS-SERVERS-CA"
-    Write-Host "  |      DNS=.servers.corp.local"
-    Write-Host "  |      DNS=.apps.corp.local"
-    Write-Host "  |"
-    Write-Host "  +-- CLIENTS-CA"
-    Write-Host "  |      UPN=@corp.local"
-    Write-Host "  |"
-    Write-Host "  +-- CODESIGN-CA"
-    Write-Host "         RFC822=@dev.corp.local"
-
-    Write-Host ""
-}
-
-###########################################################
-# PQC PREPARATION
-###########################################################
-
-function Show-PQCStatus {
-
-    Write-Host ""
-    Write-Host "==============================="
-    Write-Host "PQC PREPARATION"
-    Write-Host "==============================="
-    Write-Host ""
-
-    Write-Host "Current ADCS status :"
-    Write-Host "  RSA      : Supported"
-    Write-Host "  ECDSA    : Supported"
-
-    Write-Host ""
-    Write-Host "Future Hybrid Profiles :"
-    Write-Host ""
-
-    Write-Host "  RSA4096 + ML-DSA-65"
-    Write-Host "  ECDSA-P384 + ML-DSA-65"
-    Write-Host "  ECDSA-P384 + SLH-DSA-128f"
-
-    Write-Host ""
-    Write-Host "NIST Standards:"
-    Write-Host "  FIPS 203 (ML-KEM)"
-    Write-Host "  FIPS 204 (ML-DSA)"
-    Write-Host "  FIPS 205 (SLH-DSA)"
-
-    Write-Host ""
-}
-
-###########################################################
-# MAIN
-###########################################################
-
-if(-not (Test-Administrator))
-{
+if (-not (Test-Administrator)) {
     throw "Administrator privileges required."
 }
 
-switch($Action)
-{
+switch ($Action) {
     "install" {
         Install-ADCSRole
     }
-
     "root" {
         New-RootCA
     }
-
     "csr" {
-        if([string]::IsNullOrWhiteSpace($SubCAName))
-        {
-            throw "SubCAName required."
+        if ([string]::IsNullOrWhiteSpace($SubCAName)) {
+            throw "SubCAName is required."
         }
         New-SubCACSR `
             -SubCAName $SubCAName `
             -Profile $Profile `
             -KeyType $KeyType
     }
-
     "sign" {
-        if([string]::IsNullOrWhiteSpace($SubCAName))
-        {
-            throw "SubCAName required."
+        if ([string]::IsNullOrWhiteSpace($SubCAName)) {
+            throw "SubCAName is required."
         }
         Sign-SubCA `
             -SubCAName $SubCAName `
             -Profile $Profile
     }
-
     "crl" {
         Publish-CRL
     }
-
     "bundle" {
         Export-RootBundle
-    }
-
-    default {
-
-        Write-Host ""
-        Write-Host "Usage examples :"
-        Write-Host ""
-        Write-Host ".\CreateRootCA-v0.4.ps1 -Action install"
-        Write-Host ".\CreateRootCA-v0.4.ps1 -Action root -CAName CORP -KeyType RSA"
-        Write-Host ".\CreateRootCA-v0.4.ps1 -Action csr -SubCAName TLS-SERVERS-CA -Profile SERVER"
-        Write-Host ".\CreateRootCA-v0.4.ps1 -Action sign -SubCAName TLS-SERVERS-CA -Profile SERVER"
-        Write-Host ".\CreateRootCA-v0.4.ps1 -Action crl"
-        Write-Host ".\CreateRootCA-v0.4.ps1 -Action bundle"
-        Write-Host ""
     }
 }
