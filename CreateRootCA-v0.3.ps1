@@ -19,7 +19,8 @@
 ###########################################################################################################
 # Script de déploiement d'un ADCS et de création de la RootCa et de sa CRL
 ###########################################################################################################
-
+# Pour pouvoir executer ce script il faut : passer cette commande le terminal PowerShell (5.1) pas l'ISE (7.1)
+# Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope LocalMachine
 
 ###########################################################################################################
 # Collecte des paramètres en entrée du script et vérification
