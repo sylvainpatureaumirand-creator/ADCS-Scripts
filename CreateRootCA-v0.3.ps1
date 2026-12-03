@@ -26,28 +26,51 @@
 
 
 # Vérifie que le nombre d'arguments est suffisant
-if ($args.Count -lt 2) {
-    Write-Error "Paramètres insuffisants."
-	Usage
-    exit 1
+# Affiche l'aide si aucune option n'est fournie ou si l'utilisateur la demande.
+if ($args.Count -eq 0 -or $args[0] -in @("-h", "--help", "/?")) {
+    Usage
+    exit 0
 }
 
-# Récupération des variables d'entrée
 [string]$USAGE   = $args[0]
-[string]$Nom     = $args[1]
+[string]$Nom     = if ($args.Count -ge 2) { $args[1] } else { "" }
 [string]$Domaine = if ($args.Count -ge 3) { $args[2] } else { "local" }
 [string]$Org     = if ($args.Count -ge 4) { $args[3] } else { "org" }
 [string]$Fqdn    = "$Domaine.$Org"
+
+if ($USAGE -eq "-ca" -and [string]::IsNullOrWhiteSpace($Nom)) {
+    Write-Error "Le nom de la CA est requis avec l'option -ca."
+    Usage
+    exit 1
+}
 
 ###########################################################################################################
 function Usage {
     Write-Host ""
     Write-Host "Syntaxe du script :"
-    Write-Host "  .\script.ps1 -h								: Affiche l'aide"
-    Write-Host "  .\script.ps1 -add								: Déploiement du rôle IGC"
-    Write-Host "  .\script.ps1 -ca  Nom_de_la_CA Domaine Org	: Création de la RootCA avec le nom spécifié"
-    Write-Host "  .\script.ps1 -crl Nom_de_la_CA				: Création de la CRL de la Root"
+    Write-Host "  .\CreateRootCA-v0.3.ps1 -h"
+    Write-Host "  .\CreateRootCA-v0.3.ps1 -add"
+    Write-Host "  .\CreateRootCA-v0.3.ps1 -ca Nom_de_la_CA Domaine Org"
+    Write-Host "  .\CreateRootCA-v0.3.ps1 -crl Nom_de_la_CA"
     Write-Host ""
+}
+
+# Aucune option ou demande d'aide : afficher l'usage sans erreur.
+if ($args.Count -eq 0 -or $args[0] -in @("-h", "--help", "/?")) {
+    Usage
+    exit 0
+}
+
+[string]$USAGE   = $args[0]
+[string]$Nom     = if ($args.Count -ge 2) { $args[1] } else { "" }
+[string]$Domaine = if ($args.Count -ge 3) { $args[2] } else { "local" }
+[string]$Org     = if ($args.Count -ge 4) { $args[3] } else { "org" }
+[string]$Fqdn    = "$Domaine.$Org"
+
+if (($USAGE -eq "-ca" -or $USAGE -eq "-crl") -and [string]::IsNullOrWhiteSpace($Nom)) {
+    Write-Error "Le nom de la CA est requis avec l'option $USAGE."
+    Usage
+    exit 1
 }
 
 ###########################################################################################################
@@ -60,18 +83,27 @@ function AdminRight {
 
 ###########################################################################################################
 function DeployRootCA {
-    $feature = Get-WindowsFeature -Name ADCS-Cert-Authority
-    if ($feature.Installed) {
-        Write-Host "Le rôle 'ADCS-Cert-Authority' est déjà installé."
-    } else {
-        Write-Host "Installation du rôle 'ADCS-Cert-Authority'..."
-        try {
-            Add-WindowsFeature -Name ADCS-Cert-Authority -IncludeManagementTools | Out-Null
-            Write-Host "Rôle installé avec succès."
-        } catch {
-            Write-Error "Échec de l'installation du rôle : $_"
-            exit 1
+    try {
+        Import-Module ServerManager -ErrorAction Stop
+        $feature = Get-WindowsFeature -Name ADCS-Cert-Authority -ErrorAction Stop
+
+        if ($feature.Installed) {
+            Write-Host "Le rôle 'ADCS-Cert-Authority' est déjà installé."
+            return
         }
+
+        Write-Host "Installation du rôle 'ADCS-Cert-Authority'..."
+        $result = Install-WindowsFeature -Name ADCS-Cert-Authority -IncludeManagementTools -ErrorAction Stop
+
+        if (-not $result.Success) {
+            throw "L'installation du rôle AD CS a échoué."
+        }
+
+        Write-Host "Rôle installé avec succès."
+    }
+    catch {
+        Write-Error "Impossible de vérifier ou d'installer le rôle AD CS. Vérifiez que le script s'exécute sur Windows Server avec les droits administrateur. Détail : $_"
+        exit 1
     }
 }
 
@@ -133,14 +165,24 @@ function CreateCRL {
 
 ###########################################################################################################
 function Main {
-    AdminRight
-
     switch ($USAGE) {
-        "-add" { DeployRootCA }
-        "-ca"  { CreateRootCA }
-        "-crl" { CreateCRL }
+        "-add" {
+            AdminRight
+            DeployRootCA
         }
-        default { Usage }
+        "-ca" {
+            AdminRight
+            CreateRootCA
+        }
+        "-crl" {
+            AdminRight
+            CreateCRL
+        }
+        default {
+            Usage
+            Write-Error "Option inconnue : $USAGE"
+            exit 2
+        }
     }
 }
 
