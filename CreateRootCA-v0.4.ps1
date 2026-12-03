@@ -8,7 +8,7 @@ https://www.gnu.org/licenses/gpl-3.0.html
 Pour pouvoir executer ce script il faut : passer cette commande le terminal PowerShell (5.1)
 Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope LocalMachine
 
-.\CreateRootCA-v0.4.ps1 -Action install
+
 .\CreateRootCA-v0.4.ps1 -Action root
 .\CreateRootCA-v0.4.ps1 -Action csr -SubCAName Server-SubCA -Profile SERVER
 .\CreateRootCA-v0.4.ps1 -Action sign -SubCAName Server-SubCA -Profile SERVER
@@ -160,19 +160,6 @@ function Assert-LastExitCode {
     }
 }
 
-function Install-ADCSRole {
-    Write-Host "`nInstalling ADCS role..." -ForegroundColor Cyan
-
-    $feature = Install-WindowsFeature `
-        ADCS-Cert-Authority `
-        -IncludeManagementTools `
-        -IncludeAllSubFeature `
-        -Restart:$false
-
-    if ($feature.ExitCode -eq "Failed") {
-        throw "The ADCS role installation failed."
-    }
-}
 
 function Get-KeyParameters {
     param([string]$KeyType)
@@ -706,9 +693,7 @@ if (-not (Test-Administrator)) {
 }
 
 switch ($Action) {
-    "install" {
-        Install-ADCSRole
-    }
+
     "root" {
         New-RootCA
     }
