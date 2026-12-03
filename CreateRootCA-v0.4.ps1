@@ -2,7 +2,7 @@
 #Requires -Version 5.1
 
 <#
-Copyright (C) 2025 SyPaMir
+Copyright (C) 2025 SylPaMir
 GPL-3.0-or-later
 https://www.gnu.org/licenses/gpl-3.0.html
 #>
@@ -14,7 +14,7 @@ param(
     [string]$Action,
 
     [ValidateNotNullOrEmpty()]
-    [string]$CAName = "CORP",
+    [string]$CAName = "SyD-CA",
 
     [ValidateNotNullOrEmpty()]
     [string]$Domain = "corp",
@@ -308,51 +308,57 @@ function Get-SubConstraints {
 
 function New-CSRINF {
     param(
-        [Parameter(Mandatory)][string]$SubCAName,
-        [Parameter(Mandatory)][ValidateSet("RSA","ECDSA")][string]$KeyType
+        [Parameter(Mandatory)]
+        [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
+        [string]$SubCAName,
+
+        [Parameter(Mandatory)]
+        [ValidateSet("RSA", "ECDSA")]
+        [string]$KeyType
     )
 
     $infFile = Join-Path $BaseDir "$SubCAName.inf"
 
-    if ($KeyType -eq "RSA") {
-        $content = @"
-[Version]
-Signature="$Windows NT$"
+    $requestLines = @(
+        '[Version]'
+        'Signature="`$Windows NT`$"'
+        ''
+        '[NewRequest]'
+        "Subject = `"CN=$SubCAName`""
+    )
 
-[NewRequest]
-Subject = "CN=$SubCAName"
-KeyAlgorithm = RSA
-KeyLength = 4096
-HashAlgorithm = SHA384
-MachineKeySet = TRUE
-Exportable = FALSE
-RequestType = PKCS10
-KeySpec = 1
-KeyUsage = 0x06
-ProviderName = "Microsoft Software Key Storage Provider"
-Silent = TRUE
-"@
+    if ($KeyType -eq "RSA") {
+        $requestLines += @(
+            'KeyAlgorithm = RSA'
+            'KeyLength = 4096'
+            'HashAlgorithm = SHA384'
+            'KeySpec = 1'
+            'KeyUsage = 0x06'
+        )
     }
     else {
-        $content = @"
-[Version]
-Signature="$Windows NT$"
-
-[NewRequest]
-Subject = "CN=$SubCAName"
-KeyAlgorithm = ECDSA_P384
-HashAlgorithm = SHA384
-MachineKeySet = TRUE
-Exportable = FALSE
-RequestType = PKCS10
-KeySpec = 1
-KeyUsage = 0x06
-ProviderName = "Microsoft Software Key Storage Provider"
-Silent = TRUE
-"@
+        $requestLines += @(
+            'KeyAlgorithm = ECDSA_P384'
+            'HashAlgorithm = SHA384'
+            'KeySpec = 1'
+            'KeyUsage = 0x06'
+        )
     }
 
-    $content | Set-Content -LiteralPath $infFile -Encoding ASCII
+    $requestLines += @(
+        'MachineKeySet = TRUE'
+        'Exportable = FALSE'
+        'RequestType = PKCS10'
+        'ProviderName = "Microsoft Software Key Storage Provider"'
+        'Silent = TRUE'
+        ''
+        '[Extensions]'
+        '2.5.29.19 = "{critical}{text}"'
+        '_continue_ = "ca=TRUE&pathlength=0"'
+        '2.5.29.15 = "{critical}{hex}03 02 01 06"'
+    )
+
+    Set-Content -LiteralPath $infFile -Value $requestLines -Encoding ASCII
     return $infFile
 }
 
@@ -484,8 +490,21 @@ function New-PolicyINF {
 
 function Sign-SubCA {
     param(
-        [Parameter(Mandatory)][string]$SubCAName,
-        [Parameter(Mandatory)][string]$Profile
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SubCAName,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Profile,
+
+        # Nom DNS ou NetBIOS du serveur hébergeant la Root CA.
+        # Par défaut, on suppose que la Root CA est sur la machine courante.
+        [ValidateNotNullOrEmpty()]
+        [string]$CAHostName = $env:COMPUTERNAME,
+
+        # À fournir lors d'un second passage si la demande a été mise en attente.
+        [string]$RequestId
     )
 
     $requestFile = Join-Path $BaseDir "$SubCAName.req"
@@ -493,31 +512,64 @@ function Sign-SubCA {
         throw "CSR not found: $requestFile"
     }
 
-    $policyFile = New-PolicyINF `
-        -SubCAName $SubCAName `
-        -Profile $Profile
-
-    $certificateFile = Join-Path $BaseDir "$SubCAName.cer"
-
-    Write-Host "`nSigning SubCA..." -ForegroundColor Cyan
-
-    & certreq.exe -submit `
-        -config "" `
-        -attrib "CertificateTemplate:SubordinateCA" `
-        -policy $policyFile `
-        $requestFile `
-        $certificateFile
-
-    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Subordinate CA issuance"
-
-    if (-not (Test-Path -LiteralPath $certificateFile)) {
-        throw "Certificate issuance failed: $certificateFile was not created."
+    if ([string]::IsNullOrWhiteSpace($script:CAName)) {
+        throw "La variable CAName du script n'est pas définie."
     }
 
-    & certreq.exe -accept $certificateFile
-    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Installing the issued SubCA certificate"
+    # Même convention que dans New-RootCA : <CAName>-ROOT-CA
+    $rootCAName = '{0}-ROOT-CA' -f $script:CAName
+    $caConfig = '{0}\{1}' -f $CAHostName, $rootCAName
+    $certificateFile = Join-Path $BaseDir "$SubCAName.cer"
 
-    Write-Host "`nCertificate issued:"
+    if (-not $RequestId -and (Test-Path -LiteralPath $certificateFile)) {
+        throw "Le fichier existe déjà : $certificateFile. Déplacez-le ou renommez-le avant de soumettre une nouvelle demande."
+    }
+
+    Write-Host "`nSigning SubCA..." -ForegroundColor Cyan
+    Write-Host "CA: $caConfig"
+
+    # Vérifie que cette configuration d'AC est joignable avant la soumission.
+    & certutil.exe -config $caConfig -ping
+    Assert-LastExitCode `
+        -ExitCode $LASTEXITCODE `
+        -Operation "Connecting to the Root CA"
+
+    if ($RequestId) {
+        $certreqArgs = @(
+            "-retrieve"
+            "-config"
+            $caConfig
+            $RequestId
+            $certificateFile
+        )
+    }
+    else {
+        # -policy n'est pas une option valide pour certreq -submit.
+        $certreqArgs = @(
+            "-submit"
+            "-config"
+            $caConfig
+            $requestFile
+            $certificateFile
+        )
+    }
+
+    & certreq.exe @certreqArgs
+    Assert-LastExitCode `
+        -ExitCode $LASTEXITCODE `
+        -Operation "Subordinate CA request"
+
+    if (-not (Test-Path -LiteralPath $certificateFile)) {
+        Write-Warning "Aucun certificat n'a été récupéré. Si la demande est en attente, notez son Request ID, approuvez-la sur l'AC, puis relancez avec -RequestId."
+        return
+    }
+
+    & certreq.exe -accept -machine $certificateFile
+    Assert-LastExitCode `
+        -ExitCode $LASTEXITCODE `
+        -Operation "Installing the issued SubCA certificate"
+
+    Write-Host "`nCertificate issued and installed:"
     Write-Host $certificateFile
 }
 
