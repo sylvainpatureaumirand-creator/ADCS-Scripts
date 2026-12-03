@@ -1,34 +1,37 @@
 #Requires -RunAsAdministrator
 #Requires -Version 5.1
-
 <#
 Copyright (C) 2025 SylPaMir
 GPL-3.0-or-later
 https://www.gnu.org/licenses/gpl-3.0.html
+
+Pour pouvoir executer ce script il faut : passer cette commande le terminal PowerShell (5.1)
+Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope LocalMachine
+
+.\CreateRootCA-v0.4.ps1 -Action install
+.\CreateRootCA-v0.4.ps1 -Action root
+.\CreateRootCA-v0.4.ps1 -Action csr -SubCAName Server-SubCA -Profile SERVER
+.\CreateRootCA-v0.4.ps1 -Action sign -SubCAName Server-SubCA -Profile SERVER
+.\CreateRootCA-v0.4.ps1 -Action crl
+.\CreateRootCA-v0.4.ps1 -Action bundle
 #>
+#######################################################################
+# Collecte et validation des paramètres d'entrée
+#######################################################################
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet("install","root","csr","sign","crl","bundle")]
+    [ValidateSet("install", "root", "csr", "sign", "crl", "bundle")]
     [string]$Action,
 
     [ValidateNotNullOrEmpty()]
-    [string]$CAName = "SyD-CA",
+    [string]$ConfigPath = "C:\PKI\CA.conf",
 
-    [ValidateNotNullOrEmpty()]
-    [string]$Domain = "corp",
-
-    [ValidateNotNullOrEmpty()]
-    [string]$Org = "local",
-
-    [ValidateSet("RSA","ECDSA")]
-    [string]$KeyType = "RSA",
-
-    [ValidateSet("ROOT","POLICY","ISSUING")]
+    [ValidateSet("ROOT", "POLICY", "ISSUING")]
     [string]$CAType = "ISSUING",
 
-    [ValidateSet("SERVER","CLIENT","CODESIGN","MIXED")]
+    [ValidateSet("SERVER", "CLIENT", "CODESIGN", "MIXED")]
     [string]$Profile = "SERVER",
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
@@ -38,13 +41,102 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+#######################################################################
+# Verification du ficher de configuration de la RootCA
+#######################################################################
 $BaseDir = "C:\PKI"
-$FQDN = "$Domain.$Org"
 
 if (-not (Test-Path -LiteralPath $BaseDir)) {
     New-Item -ItemType Directory -Path $BaseDir -Force | Out-Null
 }
 
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
+    @"
+# Configuration de l'autorité de certification
+CAName=SyD-CA
+Domain=sypamir
+Org=local
+KeyType=RSA
+RootValidityYears=20
+CRLPeriodYears=5
+"@ | Set-Content -LiteralPath $ConfigPath -Encoding ASCII
+
+    throw "Le fichier $ConfigPath a été créé. Vérifiez ses valeurs puis relancez le script."
+}
+
+$settings = @{}
+$allowedKeys = @(
+    "CAName",
+    "Domain",
+    "Org",
+    "KeyType",
+    "RootValidityYears",
+    "CRLPeriodYears"
+)
+
+foreach ($line in Get-Content -LiteralPath $ConfigPath) {
+    $text = $line.Trim()
+
+    if ([string]::IsNullOrWhiteSpace($text) -or
+        $text.StartsWith("#") -or
+        $text.StartsWith(";")) {
+        continue
+    }
+
+    if ($text -notmatch '^([^=]+?)\s*=\s*(.*)$') {
+        throw "Ligne invalide dans $ConfigPath : $line"
+    }
+
+    $key = $matches[1].Trim()
+    $value = $matches[2].Trim()
+
+    if ($key -notin $allowedKeys) {
+        throw "Clé inconnue dans $ConfigPath : $key"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        throw "La valeur de '$key' est vide dans $ConfigPath."
+    }
+
+    $settings[$key] = $value
+}
+
+foreach ($key in $allowedKeys) {
+    if (-not $settings.ContainsKey($key)) {
+        throw "La clé '$key' est absente de $ConfigPath."
+    }
+}
+
+$CAName = [string]$settings["CAName"]
+$Domain = [string]$settings["Domain"]
+$Org = [string]$settings["Org"]
+$KeyType = ([string]$settings["KeyType"]).ToUpperInvariant()
+
+if ($KeyType -notin @("RSA", "ECDSA")) {
+    throw "KeyType doit être RSA ou ECDSA dans $ConfigPath."
+}
+
+[int]$RootValidityYears = 0
+if (-not [int]::TryParse(
+    [string]$settings["RootValidityYears"],
+    [ref]$RootValidityYears
+) -or $RootValidityYears -lt 1 -or $RootValidityYears -gt 100) {
+    throw "RootValidityYears doit être un nombre entre 1 et 100."
+}
+
+[int]$CRLPeriodYears = 0
+if (-not [int]::TryParse(
+    [string]$settings["CRLPeriodYears"],
+    [ref]$CRLPeriodYears
+) -or $CRLPeriodYears -lt 1 -or $CRLPeriodYears -gt 20) {
+    throw "CRLPeriodYears doit être un nombre entre 1 et 20."
+}
+
+$FQDN = "$Domain.$Org"
+
+#######################################################################
+#Functions
+#######################################################################
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -115,7 +207,7 @@ function Get-PathLength {
 
 function New-RootCA {
     $crypto = Get-KeyParameters -KeyType $KeyType
-    $rootCAName = "$CAName-ROOT-CA"
+    $rootCAName = "$CAName"
 
     Write-Host "`nCreating Root CA: $rootCAName" -ForegroundColor Cyan
 
@@ -126,7 +218,7 @@ function New-RootCA {
         CryptoProviderName = $crypto.Provider
         HashAlgorithmName = $crypto.Hash
         ValidityPeriod = "Years"
-        ValidityPeriodUnits = 20
+        ValidityPeriodUnits = $RootValidityYears
         DatabaseDirectory = "C:\Windows\System32\CertLog"
         LogDirectory = "C:\Windows\System32\CertLog"
         Force = $true
@@ -604,6 +696,10 @@ function Export-RootBundle {
     Write-Host "`nBundle exported:"
     Write-Host $exportDir
 }
+
+#######################################################################
+# Main
+#######################################################################
 
 if (-not (Test-Administrator)) {
     throw "Administrator privileges required."
