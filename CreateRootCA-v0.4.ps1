@@ -4,11 +4,11 @@
 Copyright (C) 2025 SylPaMir
 GPL-3.0-or-later
 https://www.gnu.org/licenses/gpl-3.0.html
-
+Version 0.4
 Pour pouvoir executer ce script il faut : passer cette commande le terminal PowerShell (5.1)
 Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope LocalMachine
 
-
+.\CreateRootCA-v0.4.ps1 -Action install
 .\CreateRootCA-v0.4.ps1 -Action root
 .\CreateRootCA-v0.4.ps1 -Action csr -SubCAName Server-SubCA -Profile SERVER
 .\CreateRootCA-v0.4.ps1 -Action sign -SubCAName Server-SubCA -Profile SERVER
@@ -160,6 +160,31 @@ function Assert-LastExitCode {
     }
 }
 
+function Install-ADCSRole {
+    Write-Host "`nInstalling ADCS role..." -ForegroundColor Cyan
+
+    try {
+        Import-Module ServerManager -ErrorAction Stop
+    }
+    catch {
+        throw "Impossible de charger ServerManager. Lancez le script dans Windows PowerShell 5.1 sur Windows Server. Détail : $_"
+    }
+
+    if (-not (Get-Command Install-WindowsFeature -ErrorAction SilentlyContinue)) {
+        throw "Install-WindowsFeature est indisponible dans cette session PowerShell."
+    }
+
+    $result = Install-WindowsFeature `
+        -Name ADCS-Cert-Authority `
+        -IncludeManagementTools `
+        -ErrorAction Stop
+
+    if (-not $result.Success) {
+        throw "L'installation du rôle AD CS a échoué. État : $($result.ExitCode)"
+    }
+
+    Write-Host "Résultat de l'installation : $($result.ExitCode)"
+}
 
 function Get-KeyParameters {
     param([string]$KeyType)
@@ -693,7 +718,9 @@ if (-not (Test-Administrator)) {
 }
 
 switch ($Action) {
-
+    "install" {
+        Install-ADCSRole
+    }
     "root" {
         New-RootCA
     }
