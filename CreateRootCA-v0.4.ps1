@@ -22,7 +22,7 @@ Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope LocalMachine
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet("install", "root", "csr", "sign", "crl", "bundle")]
+    [ValidateSet("install", "root", "csr", "sign", "crl", "cdp", "bundle")]
     [string]$Action,
 
     [ValidateNotNullOrEmpty()]
@@ -261,15 +261,8 @@ function New-RootCA {
 function Configure-CDPAIA {
     Write-Host "`nConfiguring CDP/AIA" -ForegroundColor Cyan
 
-    $caCertURLs = @(
-        "1:C:\Windows\System32\CertSrv\CertEnroll\%1_%3%4.crt"
-        "2:http://pki.$FQDN/AIA/%1_%3%4.crt"
-    ) -join [Environment]::NewLine
-
-    $crlURLs = @(
-        "1:C:\Windows\System32\CertSrv\CertEnroll\%3%8%9.crl"
-        "2:http://pki.$FQDN/CRL/%3%8%9.crl"
-    ) -join [Environment]::NewLine
+    $caCertURLs = "1:C:\Windows\System32\CertSrv\CertEnroll\%1_%3%4.crt`n2:http://pki.$FQDN/AIA/%1_%3%4.crt"
+    $crlURLs = "1:C:\Windows\System32\CertSrv\CertEnroll\%3%8%9.crl`n2:http://pki.$FQDN/CRL/%3%8%9.crl"
 
     & certutil.exe -setreg "CA\CACertPublicationURLs" $caCertURLs
     Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CA certificate publication URLs"
@@ -680,10 +673,38 @@ function Sign-SubCA {
 function Publish-CRL {
     Write-Host "`nGenerating CRL..." -ForegroundColor Cyan
 
-    & certutil.exe -crl
-    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "CRL generation"
+    $enrollDir = "C:\Windows\System32\CertSrv\CertEnroll"
+    if (-not (Test-Path -LiteralPath $enrollDir -PathType Container)) {
+        throw "Le dossier de publication local est introuvable : $enrollDir"
+    }
 
-    Write-Host "`nCRL generated."
+    $service = Get-Service -Name CertSvc -ErrorAction Stop
+    if ($service.Status -ne "Running") {
+        throw "Le service Active Directory Certificate Services (CertSvc) n'est pas démarré."
+    }
+
+    Write-Host "`nCRL publication configuration:"
+    $configOutput = & certutil.exe -getreg "CA\CRLPublicationURLs" 2>&1
+    $configExitCode = $LASTEXITCODE
+    $configOutput | ForEach-Object { Write-Host $_ }
+
+    if ($configExitCode -ne 0) {
+        throw "Impossible de lire CA\CRLPublicationURLs (code $configExitCode)."
+    }
+
+    Write-Host "`nRunning certutil -crl..."
+    $crlOutput = & certutil.exe -crl 2>&1
+    $crlExitCode = $LASTEXITCODE
+    $crlOutput | ForEach-Object { Write-Host $_ }
+
+    if ($crlExitCode -ne 0) {
+        throw "La génération de la CRL a échoué (code $crlExitCode). Vérifiez les URL et les chemins configurés dans CA\CRLPublicationURLs."
+    }
+
+    Write-Host "`nCRL generated successfully."
+    Get-ChildItem -LiteralPath $enrollDir -Filter "*.crl" |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 5 Name, LastWriteTime
 }
 
 function Export-RootBundle {
@@ -743,6 +764,9 @@ switch ($Action) {
     }
     "crl" {
         Publish-CRL
+    }
+    "cdp" {
+        Configure-CDPAIA
     }
     "bundle" {
         Export-RootBundle
