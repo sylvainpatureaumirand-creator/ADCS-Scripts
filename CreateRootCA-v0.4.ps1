@@ -261,16 +261,54 @@ function New-RootCA {
 function Configure-CDPAIA {
     Write-Host "`nConfiguring CDP/AIA" -ForegroundColor Cyan
 
-    $caCertURLs = "1:C:\Windows\System32\CertSrv\CertEnroll\%1_%3%4.crt`n2:http://pki.$FQDN/AIA/%1_%3%4.crt"
-    $crlURLs = "1:C:\Windows\System32\CertSrv\CertEnroll\%3%8%9.crl`n2:http://pki.$FQDN/CRL/%3%8%9.crl"
+    $configRoot = 'SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
+    $configKeyPath = "HKLM:\$configRoot"
+    $activeCA = (Get-ItemProperty -LiteralPath $configKeyPath -Name Active -ErrorAction Stop).Active
 
-    & certutil.exe -setreg "CA\CACertPublicationURLs" $caCertURLs
-    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CA certificate publication URLs"
+    if ([string]::IsNullOrWhiteSpace($activeCA)) {
+        throw "Impossible de déterminer l'instance AD CS active dans le registre."
+    }
 
-    & certutil.exe -setreg "CA\CRLPublicationURLs" $crlURLs
-    Assert-LastExitCode -ExitCode $LASTEXITCODE -Operation "Setting CRL publication URLs"
+    $registryPath = "$configRoot\$activeCA"
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($registryPath, $true)
+
+    if ($null -eq $key) {
+        throw "Impossible d'ouvrir la configuration AD CS en écriture : HKLM:\$registryPath"
+    }
+
+    try {
+        # Chaque élément du tableau devient une entrée REG_MULTI_SZ distincte.
+        [string[]]$aiaEntries = @(
+            '1:C:\Windows\System32\CertSrv\CertEnroll\%1_%3%4.crt'
+            "2:http://pki.$FQDN/AIA/%1_%3%4.crt"
+        )
+
+        [string[]]$crlEntries = @(
+            '1:C:\Windows\System32\CertSrv\CertEnroll\%3%8%9.crl'
+            "2:http://pki.$FQDN/CRL/%3%8%9.crl"
+        )
+
+        $key.SetValue(
+            'CACertPublicationURLs',
+            $aiaEntries,
+            [Microsoft.Win32.RegistryValueKind]::MultiString
+        )
+
+        $key.SetValue(
+            'CRLPublicationURLs',
+            $crlEntries,
+            [Microsoft.Win32.RegistryValueKind]::MultiString
+        )
+    }
+    finally {
+        $key.Dispose()
+    }
 
     Restart-Service CertSvc -Force
+
+    Write-Host "`nConfiguration enregistrée :"
+    & certutil.exe -getreg 'CA\CACertPublicationURLs'
+    & certutil.exe -getreg 'CA\CRLPublicationURLs'
 }
 
 function Convert-CIDRToMask {
@@ -613,8 +651,8 @@ function Sign-SubCA {
         throw "La variable CAName du script n'est pas définie."
     }
 
-    # Même convention que dans New-RootCA : <CAName>-ROOT-CA
-    $rootCAName = '{0}-ROOT-CA' -f $script:CAName
+    # Même convention que dans New-RootCA : <CAName>
+    $rootCAName = '{0}' -f $script:CAName
     $caConfig = '{0}\{1}' -f $CAHostName, $rootCAName
     $certificateFile = Join-Path $BaseDir "$SubCAName.cer"
 
